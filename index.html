@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>YOLO模型前端</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+        .upload-section {
+            margin-bottom: 20px;
+        }
+        .result {
+            margin-top: 20px;
+            padding: 10px;
+            border: 1px solid #ccc;
+            background-color: #f9f9f9;
+        }
+        .video-container {
+            position: relative;
+            display: inline-block;
+            width: 640px;
+            height: 480px;
+            border: 2px dashed #ccc;
+            background-color: #f0f0f0;
+        }
+        .placeholder {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #666;
+            font-size: 18px;
+        }
+    </style>
+</head>
+<body>
+    <h1>YOLO模型检测前端</h1>
+
+    <div class="upload-section">
+        <h2>上传图像</h2>
+        <input type="file" id="imageFile" accept="image/*">
+        <button onclick="predictImage()">检测图像</button>
+    </div>
+
+    <div class="upload-section">
+        <h2>上传视频</h2>
+        <input type="file" id="videoFile" accept="video/*">
+        <button onclick="predictVideo()">检测视频</button>
+    </div>    
+
+    <div class="upload-section">
+        <h2>摄像头实时检测</h2>
+        <div id="videoContainer" class="video-container">
+            <div id="placeholder" class="placeholder">摄像头未启动</div>
+            <video id="video" width="640" height="480" autoplay style="position: absolute; display: none;"></video>
+            <canvas id="canvas" width="640" height="480" style="position: absolute; display: none;"></canvas>
+        </div>
+        <br><br>
+        <button onclick="startCamera()">启动摄像头</button>
+        <button onclick="stopCamera()">停止摄像头</button>
+    </div>
+
+    <div id="result" class="result" style="display: none;">
+        <h3>检测结果</h3>
+        <div id="resultContent"></div>
+    </div>
+
+    <script>
+        let stream = null;
+        let websocket = null;
+        let intervalId = null;
+
+        async function predictImage() {
+            const fileInput = document.getElementById('imageFile');
+            if (!fileInput.files[0]) {
+                alert('请选择图像文件');
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('file', fileInput.files[0]);
+
+            try {
+                const response = await fetch('http://localhost:8002/predict', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const result = await response.json();
+                displayResult(result.detections, '图像检测结果');
+            } catch (error) {
+                alert('检测失败: ' + error.message);
+            }
+        }
+
+        async function predictVideo() {
+            const fileInput = document.getElementById('videoFile');
+            if (!fileInput.files[0]) {
+                alert('请选择视频文件');
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('file', fileInput.files[0]);
+
+            try {
+                const response = await fetch('http://localhost:8002/predict_video', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const result = await response.json();
+                displayVideoResult(result.video_detections);
+            } catch (error) {
+                alert('检测失败: ' + error.message);
+            }
+        }
+
+        async function startCamera() {
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                const video = document.getElementById('video');
+                video.srcObject = stream;
+
+                // 显示视频和画布，隐藏占位符
+                document.getElementById('placeholder').style.display = 'none';
+                video.style.display = 'block';
+                document.getElementById('canvas').style.display = 'block';
+
+                // 连接WebSocket
+                websocket = new WebSocket('ws://localhost:8002/ws/predict');
+                websocket.onmessage = function(event) {
+                    const data = JSON.parse(event.data);
+                    if (data.detections) {
+                        drawDetections(data.detections);
+                    }
+                };
+
+                // 每秒发送一帧
+                intervalId = setInterval(() => {
+                    captureAndSendFrame();
+                }, 1000);
+            } catch (error) {
+                alert('无法访问摄像头: ' + error.message);
+            }
+        }
+
+        function stopCamera() {
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+            }
+            if (websocket) {
+                websocket.close();
+                websocket = null;
+            }
+            if (intervalId) {
+                clearInterval(intervalId);
+                intervalId = null;
+            }
+            // 隐藏视频和画布，显示占位符
+            document.getElementById('placeholder').style.display = 'block';
+            document.getElementById('video').style.display = 'none';
+            document.getElementById('canvas').style.display = 'none';
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+
+        function captureAndSendFrame() {
+            if (!websocket || websocket.readyState !== WebSocket.OPEN) return;
+
+            const video = document.getElementById('video');
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
+
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const imageData = canvas.toDataURL('image/jpeg', 0.8);
+            websocket.send(imageData);
+        }
+
+        function drawDetections(detections) {
+            console.log('检测结果:', detections);
+            const video = document.getElementById('video');
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
+
+            // 清除之前的绘制并绘制当前帧
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            detections.forEach(detection => {
+                if (detection.bbox) {
+                    const [x1, y1, x2, y2] = detection.bbox;
+                    ctx.strokeStyle = 'red';
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+                    ctx.fillStyle = 'red';
+                    ctx.font = '16px Arial';
+                    ctx.fillText(
+                        `类${detection.class}: ${(detection.confidence * 100).toFixed(1)}%`,
+                        x1,
+                        y1 - 5
+                    );
+                } else if (detection.task === 'classify') {
+                    const label = `${detection.top1.name || 'class ' + detection.top1.class} ${(detection.top1.confidence*100).toFixed(1)}%`;
+                    // 在画布左上角显示分类结果
+                    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+                    ctx.fillRect(0, 0, 260, 28);
+                    ctx.fillStyle = 'white';
+                    ctx.font = '18px Arial';
+                    ctx.fillText(label, 6, 20);
+                }
+            });
+        }
+
+        function displayResult(detections, title) {
+            const resultDiv = document.getElementById('result');
+            const contentDiv = document.getElementById('resultContent');
+
+            let html = `<h4>${title}</h4>`;
+            if (!detections || detections.length === 0) {
+                html += '<p>未检测到任何对象</p>';
+            } else {
+                detections.forEach((detection, index) => {
+                    if (detection.task === 'classify') {
+                        html += `<div class="detection"><strong>分类结果:</strong><br>Top1: ${detection.top1.name} (类 ${detection.top1.class}) - ${(detection.top1.confidence*100).toFixed(2)}%<br>Top5:<ul>`;
+                        detection.top5.forEach(t => {
+                            html += `<li>${t.name} (类 ${t.class}) - ${(t.confidence*100).toFixed(2)}%</li>`;
+                        });
+                        html += `</ul></div>`;
+                    } else {
+                        html += `
+                            <div class="detection">
+                                <strong>检测 ${index + 1}:</strong><br>
+                                类别: ${detection.class}<br>
+                                置信度: ${(detection.confidence * 100).toFixed(2)}%<br>
+                                边界框: [${detection.bbox.join(', ')}]
+                            </div>
+                        `;
+                    }
+                });
+            }
+
+            contentDiv.innerHTML = html;
+            resultDiv.style.display = 'block';
+        }
+
+        function displayVideoResult(videoDetections) {
+            const resultDiv = document.getElementById('result');
+            const contentDiv = document.getElementById('resultContent');
+
+            let html = '<h4>视频检测结果</h4>';
+            videoDetections.forEach(frame => {
+                html += `<h5>帧 ${frame.frame}</h5>`;
+                if (frame.detections.length === 0) {
+                    html += '<p>未检测到对象</p>';
+                } else {
+                    frame.detections.forEach((detection, index) => {
+                        if (detection.task === 'classify') {
+                            html += `<div class="detection"><strong>分类:</strong><br>Top1: ${detection.top1.name} (类 ${detection.top1.class}) - ${(detection.top1.confidence*100).toFixed(2)}%<br></div>`;
+                        } else {
+                            html += `
+                                <div class="detection">
+                                    <strong>检测 ${index + 1}:</strong><br>
+                                    类别: ${detection.class}<br>
+                                    置信度: ${(detection.confidence * 100).toFixed(2)}%<br>
+                                    边界框: [${detection.bbox.join(', ')}]
+                                </div>
+                            `;
+                        }
+                    });
+                }
+            });
+
+            contentDiv.innerHTML = html;
+            resultDiv.style.display = 'block';
+        }
+    </script>
+</body>
+</html>
